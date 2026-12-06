@@ -157,6 +157,7 @@ if is_client; then
   say "[client] launcher + Service"
   install -d "$RP_DIR/bin" 2>/dev/null || mkdir -p "$RP_DIR/bin"
   [ -f "$CLIENT_DIR/hangul-romanize" ] && install_file "$CLIENT_DIR/hangul-romanize" "$RP_DIR/bin/hangul-romanize" 755
+  [ -f "$CLIENT_DIR/linux-host-setup.sh" ] && install_file "$CLIENT_DIR/linux-host-setup.sh" "$RP_DIR/bin/linux-host-setup.sh" 644
   install_file "$CLIENT_DIR/remote-pair-launch" "$LAUNCHER" 755
   svc_src="$CLIENT_DIR/Launch Remote Pair.workflow"
   svc_dst="$SERVICES_DIR/Launch Remote Pair.workflow"

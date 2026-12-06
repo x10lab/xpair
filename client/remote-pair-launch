@@ -11,8 +11,13 @@
 #   • computer-use: session is added to the patched tmux-aqua server socket started by
 #                   RemotePairHost → claude/claudex inherits its permissions
 #   • non-interactive: RP_YES=1 (or --yes) skips all prompts (auto dir creation, etc.)
+#   • multi-host: REMOTE_HOSTS="a b" lists selectable hosts (REMOTE_HOST = default); hosts without
+#                   tmux-aqua (e.g. Linux) use plain tmux + ssh -t attach (no macOS computer-use;
+#                   a virtual desktop from 'remote-pair linux-setup' is exported as DISPLAY).
+#                   Per-host path maps: FOLDER_MAPS_<host, non-alnum→_> overrides FOLDER_MAPS.
+#   • prompt order: device → engine (session names depend on the engine suffix).
 #
-# Usage:  remote-pair-launch [--local|--remote] [--fresh] [--yes] [--engine <claude|claudex|codex|opencode>] [<dir>]
+# Usage:  remote-pair-launch [--local|--remote|--host <ssh-host>] [--fresh] [--yes] [--engine <claude|claudex|codex|opencode>] [<dir>]
 #         (typically called via 'remote-pair launch <dir>' or a Finder Service)
 set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.opencode/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -24,14 +29,17 @@ for _f in common host client; do
   [ -f "$RP_DIR/$_f.env" ] && { set -a; . "$RP_DIR/$_f.env"; set +a; }
 done
 REMOTE_HOST="${REMOTE_HOST:-}"
+REMOTE_HOSTS="${REMOTE_HOSTS:-$REMOTE_HOST}"   # all selectable hosts (space-separated); REMOTE_HOST = default
 APP_NAME="${APP_NAME:-RemotePairHost}"
 BUNDLE_PREFIX="${BUNDLE_PREFIX:-com.x10lab.remote-pair-host}"
-REMOTE_BIN="${REMOTE_BIN:-\$HOME/.local/bin}"          # path evaluated on the remote side (preserve quoting)
 LOCAL_BIN="${LOCAL_BIN:-$HOME/.local/bin}"
 AQUA_SOCK="${AQUA_SOCK:-/tmp/aqua-tmux-rp.sock}"
 MOSH_SERVER="${MOSH_SERVER:-/opt/homebrew/bin/mosh-server}"
 FOLDER_MAPS="${FOLDER_MAPS:-}"
 HROMANIZE="${HROMANIZE:-$RP_DIR/bin/hangul-romanize}"
+# Remote tmux wrapper (evaluated on the host): macOS host → patched tmux-aqua on the RemotePair
+# socket (computer-use); Linux/other host without tmux-aqua → plain tmux on its default socket.
+RTM_FN="tm() { if [ -x \"\$HOME/.local/bin/tmux-aqua\" ]; then \"\$HOME/.local/bin/tmux-aqua\" -S '${AQUA_SOCK}' \"\$@\"; else tmux \"\$@\"; fi; }"
 RP_ENGINE="${RP_ENGINE:-}"
 RP_ENGINE_EXPLICIT=0
 [ -n "$RP_ENGINE" ] && RP_ENGINE_EXPLICIT=1
@@ -48,6 +56,7 @@ TARGET_PREF=""; FRESH=0; RP_YES="${RP_YES:-0}"; DIR_ARG=""
 while [ $# -gt 0 ]; do case "$1" in
   --local)  TARGET_PREF=local; shift ;;
   --remote) TARGET_PREF=remote; shift ;;
+  --host)   [ $# -ge 2 ] || { printf 'missing value for --host\n' >&2; exit 2; }; REMOTE_HOST="$2"; TARGET_PREF=remote; shift 2 ;;
   --fresh)  FRESH=1; shift ;;
   --yes|-y) RP_YES=1; shift ;;
   --engine) [ $# -ge 2 ] || { printf 'missing value for --engine\n' >&2; exit 2; }; RP_ENGINE="$2"; RP_ENGINE_EXPLICIT=1; shift 2 ;;
@@ -149,46 +158,27 @@ map_to_host() { # $1=clientDir → echo hostDir
 # Stored in a permanent location (not .cache which may be deleted).
 _TRCACHE="$RP_DIR/session-names"
 # Folder basename → readable ASCII slug.
-#  · Already ASCII → use as-is (no translation)
-#  · Non-ASCII (e.g. Korean) → translate to English via claude haiku (cached → deterministic)
-#  · Translation fails (offline/no claude) → romanize fallback via hangul-romanize
-#  · Last resort: use original name.
-# Runs on client only — result is injected into remote, so host needs no claude/translation dependency.
+#  · Already ASCII → use as-is
+#  · Non-ASCII (e.g. Korean) → hangul-romanize (macOS built-in ICU transform; offline, deterministic)
+#  · Last resort: original name.
+# Cache namespaces are kept per engine family so existing session names stay stable: claude uses the
+# legacy key (older entries may be haiku translations), other engines the `rom:` key.
+# Runs on client only — result is injected into remote, so the host needs no romanizer.
 _readable() {
   local s="$1"
   case "$s" in
-    *[!A-Za-z0-9._-]*) : ;;                 # non-ASCII → translate
+    *[!A-Za-z0-9._-]*) : ;;                 # non-ASCII → romanize
     *) printf '%s' "$s"; return ;;          # already ASCII → use as-is (fast path)
   esac
-  local eng=""
-  # Only plain `claude` uses the `claude -p` translation and its cache. claudex (proxy),
-  # codex, and opencode romanize instead: they must NOT call `claude -p` (it would hit the
-  # user's real Claude account / the wrong proxy) and must NOT share claude's cache key
-  # (keyed on the folder name only — a cross-engine write would poison claude's session
-  # name and break reattach). They cache under a separate `rom:` namespace so their own
-  # slug stays stable regardless of whether hangul-romanize is installed yet.
+  local key cf eng=""
   case "$RP_ENGINE" in
-    claude) ;;
-    *)
-      local rkey rcf
-      rkey="$(printf 'rom:%s' "$s" | shasum -a 256 | cut -c1-12)"; rcf="$_TRCACHE/$rkey"
-      [ -s "$rcf" ] && { cat "$rcf"; return; }
-      [ -x "$HROMANIZE" ] && eng="$("$HROMANIZE" "$s")"
-      [ -z "$eng" ] && eng="$s"
-      mkdir -p "$_TRCACHE"; printf '%s' "$eng" > "$rcf"; printf '%s' "$eng"; return ;;
+    claude) key="$(printf '%s' "$s" | shasum -a 256 | cut -c1-12)" ;;
+    *)      key="$(printf 'rom:%s' "$s" | shasum -a 256 | cut -c1-12)" ;;
   esac
-  local key cf
-  key="$(printf '%s' "$s" | shasum -a 256 | cut -c1-12)"; cf="$_TRCACHE/$key"
+  cf="$_TRCACHE/$key"
   [ -s "$cf" ] && { cat "$cf"; return; }    # cache hit → always same result (stable re-attach)
-  if command -v claude >/dev/null 2>&1; then
-    printf '  translating session name (first time only): %s ...\n' "$s" >&2
-    eng="$(claude -p --model haiku "Convert this folder name to a short English tmux session slug: lowercase, ascii, max 15 chars, 1-3 words (hyphen between words), no spaces/quotes/explanation. Output ONLY the slug. Folder: $s" 2>/dev/null | head -1)"
-    eng="$(printf '%s' "$eng" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C sed 's/[^a-z0-9-]/-/g; s/-\{2,\}/-/g; s/^-//; s/-$//' | cut -c1-24)"
-  fi
-  [ -z "$eng" ] && [ -x "$HROMANIZE" ] && eng="$("$HROMANIZE" "$s")"   # fallback: romanize
-  [ -z "$eng" ] && eng="$s"                                            # last resort: original
-  # Cache regardless of source (translated/romanized/original) → won't re-compute even if claude
-  # comes back online (preserves name determinism).
+  [ -x "$HROMANIZE" ] && eng="$("$HROMANIZE" "$s")"
+  [ -z "$eng" ] && eng="$s"
   mkdir -p "$_TRCACHE"; printf '%s' "$eng" > "$cf"; printf '%s' "$eng"
 }
 # Session name base = <readable-name>-<full-path-hash5> — prevents collisions for same basename
@@ -198,14 +188,6 @@ _proj_base() {
   name="$(_readable "$(basename "$dir")" | cut -c1-15 | LC_ALL=C sed 's/-$//')"   # cap readable name at 15 chars
   printf '%s_%s' "$name" "$(printf '%s' "$dir" | shasum -a 256 | cut -c1-5)"       # name_hash (underscore separator)
 }
-# Session name = "<host>_<proj_base>" — glance at the bottom-left status-left [...] to know which machine.
-# (':' is a tmux reserved char → normalize to '_'. '.' too: .claude → _claude)
-# Local session name is based on PROJECT_DIR; remote session name on map_to_host result —
-# both computed locally (SSOT; cache avoids duplicate claude calls).
-choose_engine   # finalize engine BEFORE _proj_base — non-Claude engines must not hit the claude -p slug path
-LOCAL_PROJ="${LOCAL_HOST}_$(_proj_base "$PROJECT_DIR")"
-LOCAL_PROJ="${LOCAL_PROJ//[.:]/_}"
-[ "$RP_ENGINE" != claude ] && LOCAL_PROJ="${LOCAL_PROJ}-${RP_ENGINE}"
 
 # ── respawn body (engine + crash restart) ──
 respawn_body() {
@@ -245,7 +227,7 @@ export PATH="$HOME/.local/bin:$HOME/.opencode/bin:/opt/homebrew/bin:/usr/local/b
 RC="${CLAUDE_WARP_RC:-$(hostname -s)_$(basename "$PWD")}"
 RC="${RC//[.:]/_}"
 export CLAUDE_WARP_RC="$RC"
-OWN_SID="$(uuidgen | tr 'A-Z' 'a-z')"
+OWN_SID="$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr 'A-Z' 'a-z')"
 FIRST_LAUNCH=1
 while :; do
   # A newly-created tmux always starts a fresh Claude conversation. Existing live
@@ -255,7 +237,7 @@ while :; do
   if [ "$FIRST_LAUNCH" = 1 ]; then
     claude --dangerously-skip-permissions --session-id "$OWN_SID" --remote-control "$RC"
   elif ! claude --dangerously-skip-permissions --resume "$OWN_SID" --remote-control "$RC"; then
-    OWN_SID="$(uuidgen | tr 'A-Z' 'a-z')"
+    OWN_SID="$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr 'A-Z' 'a-z')"
     claude --dangerously-skip-permissions --session-id "$OWN_SID" --remote-control "$RC"
   else
     :
@@ -307,7 +289,7 @@ claudex_run() {
   ENABLE_TOOL_SEARCH=false \
   claude --model gpt-5.6-sol --dangerously-skip-permissions "$@"
 }
-OWN_SID="$(uuidgen | tr 'A-Z' 'a-z')"
+OWN_SID="$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr 'A-Z' 'a-z')"
 FIRST_LAUNCH=1
 while :; do
   # A newly-created tmux always starts a fresh conversation. Existing live context
@@ -317,7 +299,7 @@ while :; do
   if [ "$FIRST_LAUNCH" = 1 ]; then
     claudex_run --session-id "$OWN_SID" --remote-control "$RC"
   elif ! claudex_run --resume "$OWN_SID" --remote-control "$RC"; then
-    OWN_SID="$(uuidgen | tr 'A-Z' 'a-z')"
+    OWN_SID="$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr 'A-Z' 'a-z')"
     claudex_run --session-id "$OWN_SID" --remote-control "$RC"
   else
     :
@@ -424,14 +406,14 @@ _local_next_n() {
 # state: "new" | "reattach" | "fresh"
 _remote_next_n() {
   local base="$1" n=1 target
-  while pgrep -f "mosh-client.*attach -d -t =${base}_${n}( |\$)" >/dev/null 2>&1; do
+  while pgrep -f "(mosh-client|ssh).*attach -d -t '?=${base}_${n}'?( |\$)" >/dev/null 2>&1; do
     n=$((n+1))
   done
   if [ "$n" -gt 1 ]; then
     printf '%s fresh' "$n"
-  elif printf -v target '%q' "=${base}_1" && \
+  elif target="'=${base}_1'" && \
       ssh -n -o BatchMode=yes -o ConnectTimeout=3 "$REMOTE_HOST" \
-      "${REMOTE_BIN}/tmux-aqua -S ${AQUA_SOCK} has-session -t $target" >/dev/null 2>&1; then
+      "${RTM_FN}; tm has-session -t $target" >/dev/null 2>&1; then   # quoted: zsh hosts expand a bare =word
     printf '1 reattach'
   else
     printf '1 new'
@@ -508,16 +490,18 @@ launch_local() {
   fi
 }
 
-# ── target decision ──
-# LOCAL_HOST == REMOTE_HOST → local. Otherwise --local/--remote flag; if absent: RP_YES→remote, else interactive.
-
-# Remote session name is computed locally from the MAPPED host path —
-# safe even if the remote has no romanize/claude.
-# Computed here (before the prompt) so _remote_next_n can annotate the interactive prompt.
-HOST_DIR="$(map_to_host "$PROJECT_DIR")"
-REMOTE_PROJ="${REMOTE_HOST}_$(_proj_base "$HOST_DIR")"
-REMOTE_PROJ="${REMOTE_PROJ//[.:]/_}"
-[ "$RP_ENGINE" != claude ] && REMOTE_PROJ="${REMOTE_PROJ}-${RP_ENGINE}"
+# ── target decision: device first, then engine ──
+# LOCAL_HOST == REMOTE_HOST → local. Otherwise --local/--remote/--host flag; if absent: RP_YES→remote,
+# else interactive (all REMOTE_HOSTS + local).
+# Per-host folder mappings: FOLDER_MAPS_<host with non-alnum → _> overrides FOLDER_MAPS
+# (e.g. FOLDER_MAPS_gh_ci_1 for a Linux host whose home differs). Falls back to FOLDER_MAPS.
+_FOLDER_MAPS_DEFAULT="$FOLDER_MAPS"
+use_host() { # $1=host → REMOTE_HOST + its folder maps
+  REMOTE_HOST="$1"
+  local v="FOLDER_MAPS_${1//[^A-Za-z0-9]/_}"
+  FOLDER_MAPS="${!v:-$_FOLDER_MAPS_DEFAULT}"
+}
+use_host "$REMOTE_HOST"
 
 if [ -n "$TARGET_PREF" ]; then
   TARGET="$TARGET_PREF"
@@ -526,15 +510,31 @@ elif [ -z "$REMOTE_HOST" ] || [ "$LOCAL_HOST" = "$REMOTE_HOST" ]; then
 elif [ "$RP_YES" = 1 ]; then
   TARGET=remote
 else
-  # Compute prospective session annotations (best-effort, no extra ssh round-trips)
-  _rn_out="$(_remote_next_n "$REMOTE_PROJ")"
-  _rn="${_rn_out%% *}"; _rs="${_rn_out#* }"
-  _ln_out="$(_local_next_n "$LOCAL_PROJ")"
-  _ln="${_ln_out%% *}"; _ls="${_ln_out#* }"
-  printf 'Launch %s for "%s":\n  [1] %s (remote, default)  → session _%s  (%s)\n  [2] %s (local)            → session _%s  (%s)\n' \
-    "$(engine_label "$RP_ENGINE")" "$LOCAL_PROJ" "$REMOTE_HOST" "$_rn" "$_rs" "$LOCAL_HOST" "$_ln" "$_ls"
-  ans="$(ask 'select [1/2]: ')"; [ "${ans:-1}" = 2 ] && TARGET=local || TARGET=remote
+  printf 'Launch "%s" on:\n' "$(basename "$PROJECT_DIR")"
+  _hosts=(); _i=0
+  for _h in $REMOTE_HOSTS; do
+    [ "$_h" = "$LOCAL_HOST" ] && continue
+    _hosts+=("$_h"); _i=$((_i+1))
+    printf '  [%s] %s (remote%s)\n' "$_i" "$_h" "$([ "$_i" = 1 ] && echo ', default')"
+  done
+  printf '  [%s] %s (local)\n' "$((_i+1))" "$LOCAL_HOST"
+  ans="$(ask "select device [1-$((_i+1))]: ")"; ans="${ans:-1}"
+  case "$ans" in *[!0-9]*|0) ans=1 ;; esac
+  if [ "$ans" -gt "$_i" ]; then TARGET=local; else TARGET=remote; use_host "${_hosts[$((ans-1))]}"; fi
 fi
+
+choose_engine   # after the device: engine suffix + romanize cache namespace feed the session names
+
+# Session name = "<host>_<proj_base>[-engine]" — glance at the bottom-left status-left [...] to know which machine.
+# (':' is a tmux reserved char → normalize to '_'. '.' too: .claude → _claude)
+# Remote session name is computed locally from the MAPPED host path — safe even if the remote has no romanizer.
+LOCAL_PROJ="${LOCAL_HOST}_$(_proj_base "$PROJECT_DIR")"
+LOCAL_PROJ="${LOCAL_PROJ//[.:]/_}"
+[ "$RP_ENGINE" != claude ] && LOCAL_PROJ="${LOCAL_PROJ}-${RP_ENGINE}"
+HOST_DIR="$(map_to_host "$PROJECT_DIR")"
+REMOTE_PROJ="${REMOTE_HOST}_$(_proj_base "$HOST_DIR")"
+REMOTE_PROJ="${REMOTE_PROJ//[.:]/_}"
+[ "$RP_ENGINE" != claude ] && REMOTE_PROJ="${REMOTE_PROJ}-${RP_ENGINE}"
 [ "$TARGET" = local ] && launch_local
 
 # Expose ssh errors verbatim — timeout/key-rejection/host-key errors must appear on screen + in log.
@@ -559,11 +559,10 @@ for p in (d.get("Peer") or {}).values():
       printf 'no online exit-node candidate in `tailscale status`\n' >&2
     fi
   else
-    printf '  ⚠ tailscale CLI not found (cannot auto-set exit-node) — retrying reach / falling back to local\n' >&2
+    printf '  ⚠ tailscale CLI not found (cannot auto-set exit-node) — retrying reach\n' >&2
   fi
   if ! reach; then
-    printf '⚠ cannot reach %s — falling back to local (%s) automatically (check status bar).\n' "$REMOTE_HOST" "$LOCAL_HOST" >&2
-    launch_local
+    die "✗ cannot reach $REMOTE_HOST (offline?) — not falling back to local. Use --local to run here." 3
   fi
 fi
 
@@ -581,15 +580,14 @@ done
 case "$DIR_CHECK" in
   *__YES__*) : ;;
   *__NO__*)
-    printf '%s does not exist on %s (mapped host path).\n' "$HOST_DIR" "$REMOTE_HOST" >&2
-    mk="$(ask 'create the directory on host? [y/N]: ')"; [ "$RP_YES" = 1 ] && mk=y
+    # message goes in the prompt itself: stderr is teed asynchronously and would print after the /dev/tty prompt
+    mk="$(ask "$HOST_DIR does not exist on $REMOTE_HOST (mapped host path). create it? [y/N]: ")"; [ "$RP_YES" = 1 ] && mk=y
     case "${mk:-n}" in
       [yY]*) ssh "$REMOTE_HOST" "mkdir -p '${HOST_DIR}'" || die "mkdir failed ($REMOTE_HOST)" 4 ;;
       *)     die "cancelled: directory missing on host ($HOST_DIR)" 5 ;;
     esac ;;
   *)
-    printf '⚠ %s dir-check ssh failed 3 times — falling back to local (%s).\n' "$REMOTE_HOST" "$LOCAL_HOST" >&2
-    launch_local ;;
+    die "✗ $REMOTE_HOST dir-check ssh failed 3 times — not falling back to local. Use --local to run here." 3 ;;
 esac
 
 # ── zombie tab cleanup ──
@@ -598,7 +596,7 @@ esac
 # Query the host's attach list and kill local clients with no matching server → tab closes + number freed.
 # On ssh failure, conservatively treat all as alive (use next number — better than killing wrongly).
 if ATT_RAW="$(ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$REMOTE_HOST" \
-     "${REMOTE_BIN}/tmux-aqua -S ${AQUA_SOCK} list-sessions -F '#S #{session_attached}' 2>/dev/null || true")"; then
+     "${RTM_FN}; tm list-sessions -F '#S #{session_attached}' 2>/dev/null || true")"; then
   ATT="$(printf '%s\n' "$ATT_RAW" | awk '($2!="0"){printf "%s ", $1}')"
   { pgrep -fl mosh-client 2>/dev/null | grep -E "attach -d -t =${REMOTE_PROJ}_[0-9]+" || true; } | while IFS= read -r line; do
     pid="${line%% *}"
@@ -632,6 +630,8 @@ set -e
 export PATH="\$HOME/.local/bin:\$HOME/.opencode/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
 export LANG=en_US.UTF-8
 export LC_ALL=en_US.UTF-8
+# Linux hosts often lack en_US.UTF-8 → C.UTF-8 (keeps tmux in UTF-8 mode)
+[ "\$(uname -s)" = Darwin ] || locale -a 2>/dev/null | grep -qix 'en_US.utf-\?8' || { export LANG=C.UTF-8 LC_ALL=C.UTF-8; }
 if [ "${RP_ENGINE}" = claude ]; then
   if ! command -v claude >/dev/null 2>&1; then
     printf 'claude not found on %s (PATH=%s)\n' "\$(hostname -s)" "\$PATH" >&2
@@ -671,16 +671,23 @@ SESSION='${REMOTE_PROJ}'
 # ${APP_NAME}.app (menu bar, AX+SR granted) starts the patched-tmux (daemon→setsid, no reparent)
 # server as a child. Remote: just add a session to that server and claude inside inherits
 # ${APP_NAME}'s permissions → computer-use works.
-SOCK="${AQUA_SOCK}"
-TMUXB="${REMOTE_BIN}/tmux-aqua"
-tm() { "\$TMUXB" -S "\$SOCK" "\$@"; }
-# Ensure ${APP_NAME} host server is running (LaunchAgent normally starts it; start directly if not)
-if ! tm has-session 2>/dev/null; then
-  open -a "${APP_NAME}" 2>/dev/null || /bin/launchctl kickstart "gui/\$(id -u)/${BUNDLE_PREFIX}" 2>/dev/null || true
-  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do tm has-session 2>/dev/null && break; sleep 0.5; done
-fi
-if ! tm has-session 2>/dev/null; then
-  printf '⚠ ${APP_NAME} host (${AQUA_SOCK}) not running — check ~/Applications/${APP_NAME}.app\n' >&2; exit 13
+${RTM_FN}
+if [ -x "\$HOME/.local/bin/tmux-aqua" ]; then
+  # Ensure ${APP_NAME} host server is running (LaunchAgent normally starts it; start directly if not)
+  if ! tm has-session 2>/dev/null; then
+    open -a "${APP_NAME}" 2>/dev/null || /bin/launchctl kickstart "gui/\$(id -u)/${BUNDLE_PREFIX}" 2>/dev/null || true
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do tm has-session 2>/dev/null && break; sleep 0.5; done
+  fi
+  if ! tm has-session 2>/dev/null; then
+    printf '⚠ ${APP_NAME} host (${AQUA_SOCK}) not running — check ~/Applications/${APP_NAME}.app\n' >&2; exit 13
+  fi
+  # mosh attach needs tmux-aqua + mosh-server on the host
+  if [ -x '${MOSH_SERVER}' ]; then echo __ATTACH__:mosh; fi
+else
+  command -v tmux >/dev/null 2>&1 || { printf 'tmux not found on %s\n' "\$(hostname -s)" >&2; exit 10; }
+  echo "__ATTACH__:ssh"   # plain-tmux host (e.g. Linux): no macOS computer-use, attach over ssh -t
+  # Virtual desktop from 'remote-pair linux-setup' → hand DISPLAY to the agent (GUI control via xdotool)
+  if [ -S /tmp/.X11-unix/X${RP_DISPLAY:-1} ]; then RDISP=":${RP_DISPLAY:-1}"; fi
 fi
 # Session number (_N) is determined on the client from local tab facts and injected here.
 # If session exists → attach -d take-over; stale client is dropped and its mosh-server exits,
@@ -690,12 +697,14 @@ NEED_CREATE=1
 if tm has-session -t "=\$SESSION" 2>/dev/null; then NEED_CREATE=0; fi
 if [ "\$NEED_CREATE" = 1 ]; then
   T=\$(mktemp -t claude-respawn.XXXXXX)
-  { printf "export CLAUDE_WARP_RC=%q\n" "\$SESSION"; printf '%s' "\$ENGINE_ENV_B64" | base64 -d; printf '%s' "\$RESPAWN_B64" | base64 -d; } > "\$T"
+  { printf "export CLAUDE_WARP_RC=%q\n" "\$SESSION"
+    if [ -n "\${RDISP:-}" ]; then printf "export DISPLAY=%s\n" "\$RDISP"; fi
+    printf '%s' "\$ENGINE_ENV_B64" | base64 -d; printf '%s' "\$RESPAWN_B64" | base64 -d; } > "\$T"
   tm new-session -d -x ${COLS} -y ${LINES} -s "\$SESSION" -c '${HOST_DIR}' "bash \$T"
 fi
 # host-side session-lifecycle log (correlation id = session name; records which client attached)
 RPLOG="\$HOME/.remote-pair/logs/remote-pair.log"; mkdir -p "\$(dirname "\$RPLOG")"
-sz=\$(stat -f %z "\$RPLOG" 2>/dev/null || echo 0); [ "\$sz" -gt 5000000 ] && mv -f "\$RPLOG" "\$RPLOG.1" 2>/dev/null || true
+sz=\$(stat -c %s "\$RPLOG" 2>/dev/null || stat -f %z "\$RPLOG" 2>/dev/null || echo 0); [ "\$sz" -gt 5000000 ] && mv -f "\$RPLOG" "\$RPLOG.1" 2>/dev/null || true
 printf '%s SESSION: %s %s (client=%s)\n' "\$(date '+%FT%T%z')" "\$([ "\$NEED_CREATE" = 1 ] && echo created || echo attached)" "\$SESSION" "${LOCAL_HOST}" >> "\$RPLOG"
 printf '__SESSION__:%s\n' "\$SESSION"
 EOF
@@ -706,14 +715,15 @@ EOF
 SSH_RC=0
 SSH_OUT="$(ssh -o BatchMode=yes "$REMOTE_HOST" "$REMOTE_SCRIPT" 2>&1)" || SSH_RC=$?
 # Show setup output to user but strip the marker line
-printf '%s\n' "$SSH_OUT" | grep -v '^__SESSION__:' || true
+printf '%s\n' "$SSH_OUT" | grep -v '^__SESSION__:\|^__ATTACH__:' || true
 ACTUAL_SESSION="$(printf '%s\n' "$SSH_OUT" | grep '^__SESSION__:' | tail -1 | sed 's/^__SESSION__://')"
+ATTACH_MODE="$(printf '%s\n' "$SSH_OUT" | grep '^__ATTACH__:' | tail -1 | sed 's/^__ATTACH__://')"
 [ "$SSH_RC" -ne 0 ] && die "remote setup failed (exit=$SSH_RC)" "$SSH_RC"
 [ -z "$ACTUAL_SESSION" ] && die "failed to extract remote session name" 12
 
 # Phase 2: attach via mosh (UDP-based — resilient to tmux freezes / network hiccups).
 # Fall back to ssh -t if mosh is unavailable.
-if command -v mosh >/dev/null 2>&1; then
+if [ "$ATTACH_MODE" = mosh ] && command -v mosh >/dev/null 2>&1; then
   printf 'attaching via mosh → tmux session "%s" on %s ...\n' "$ACTUAL_SESSION" "$REMOTE_HOST"
   # Specify full paths for mosh-server and tmux-aqua (patched) — bypasses non-interactive PATH.
   # Commands after mosh '--' are execvp'd directly (no shell) → variables like '$HOME' are NOT expanded.
@@ -732,7 +742,7 @@ if command -v mosh >/dev/null 2>&1; then
   # the next attach -d recovers it (dual safety net).
   on_tab_close() {
     ( trap '' HUP; ssh -n -o BatchMode=yes -o ConnectTimeout=3 "$REMOTE_HOST" \
-        "${REMOTE_BIN}/tmux-aqua -S ${AQUA_SOCK} detach-client -s '=$ACTUAL_SESSION'" \
+        "${RTM_FN}; tm detach-client -s '=$ACTUAL_SESSION'" \
         >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 &
     exit 129
   }
@@ -740,6 +750,7 @@ if command -v mosh >/dev/null 2>&1; then
   mosh --server="$MOSH_SERVER" "$REMOTE_HOST" -- "$HOME/.local/bin/tmux-aqua" -S "$AQUA_SOCK" attach -d -t "=$ACTUAL_SESSION"
   exit $?
 else
-  printf 'mosh not found → falling back to ssh -t (attach tmux "%s") ...\n' "$ACTUAL_SESSION"
-  exec ssh -t "$REMOTE_HOST" "$REMOTE_BIN/tmux-aqua -S '$AQUA_SOCK' attach -d -t '=$ACTUAL_SESSION'"
+  printf 'attaching via ssh -t → tmux session "%s" on %s ...\n' "$ACTUAL_SESSION" "$REMOTE_HOST"
+  # Quote '=SESS': a zsh login shell (macOS host) would expand a bare =word as a command path.
+  exec ssh -t "$REMOTE_HOST" "${RTM_FN}; tm attach -d -t '=$ACTUAL_SESSION'"
 fi

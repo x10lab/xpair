@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # remote-pair — RemotePair single entry-point CLI (client side).
 #
-#   remote-pair launch [<dir>] [--local|--remote] [--fresh] [--yes] [--engine <claude|claudex|codex|opencode>]
+#   remote-pair launch [<dir>] [--local|--remote|--host <ssh-host>] [--fresh] [--yes] [--engine <claude|claudex|codex|opencode>]
 #                              Launch/attach a claude session (remote host/local) for a folder. Prompts to register if unmapped.
 #   remote-pair ls             List host (or local) tmux-aqua sessions + registered folder mappings
 #   remote-pair map [list|add <clientDir> [hostDir]|rm <clientDir>]
 #                              Folder mappings with identical content on both machines (external sync assumed). Omit hostDir = same path.
 #   remote-pair config [list|get <key>|set <key> <value>|maps]
-#                              View/edit client config. keys: host (REMOTE_HOST), terminal (iterm2|terminal).
+#                              View/edit client config. keys: host (REMOTE_HOST, default), hosts (REMOTE_HOSTS, "a b" selectable), terminal (iterm2|terminal).
 #   remote-pair onboard        Interactive, re-runnable client setup (host, terminal app, folder mapping, doctor).
 #   remote-pair open-gui <dir> Open the configured terminal app in a new window running 'launch <dir>'.
 #   remote-pair doctor         Check SSH key connection, host app, tmux + guidance
@@ -17,6 +17,8 @@
 #   remote-pair logs [--host] [-f] [-n N]   Tail logs (local launcher/app; --host = host logs over ssh; -f = follow)
 #   remote-pair self-update    Update client (launcher/CLI/romanize) to latest from GitHub (keep in sync with host)
 #   remote-pair host           Ensure the tmux-aqua host server is up (when the app is local)
+#   remote-pair linux-setup <host>  Make a Linux host GUI-capable (Xvnc+XFCE desktop, xdotool, claude linux-gui skill)
+#   remote-pair gui [host]     Open the host's virtual desktop in Screen Sharing (ssh-tunneled VNC)
 #   remote-pair help
 #
 # config: ~/.remote-pair/{common,host,client}.env (finalized by install.sh — outside .claude, self-contained).
@@ -219,14 +221,16 @@ cmd_config() {
     list|"")
       c "RemotePair client config"
       printf '%-12s %s\n' "host"     "${REMOTE_HOST:-(local-only)}"
+      printf '%-12s %s\n' "hosts"    "${REMOTE_HOSTS:-${REMOTE_HOST:-(none)}}"
       printf '%-12s %s\n' "terminal" "$TERMINAL_APP"
       printf '%-12s %s\n' "mappings" "$([ -n "$FOLDER_MAPS" ] && printf '%s' "$FOLDER_MAPS" | tr ';' '\n' | grep -c . || echo 0)"
       ;;
     get)
       case "${2:-}" in
         host)     printf '%s\n' "$REMOTE_HOST" ;;
+        hosts)    printf '%s\n' "${REMOTE_HOSTS:-$REMOTE_HOST}" ;;
         terminal) printf '%s\n' "$TERMINAL_APP" ;;
-        *) echo "config get <host|terminal>" >&2; return 2 ;;
+        *) echo "config get <host|hosts|terminal>" >&2; return 2 ;;
       esac
       ;;
     set)
@@ -242,6 +246,9 @@ cmd_config() {
           else
             ok "host cleared (local-only mode)"
           fi
+          ;;
+        hosts)   # space-separated selectable hosts shown by 'launch' (REMOTE_HOST stays the default)
+          rp_set REMOTE_HOSTS "$val"; REMOTE_HOSTS="$val"; ok "hosts set: ${val:-(cleared → host only)}"
           ;;
         terminal)
           case "$val" in
@@ -368,6 +375,8 @@ cmd_launch() {
   while [ $# -gt 0 ]; do case "$1" in
     --local|--remote|--fresh|--yes|-y) pass+=("$1"); [ "$1" = "--yes" ] || [ "$1" = "-y" ] && RP_YES=1; shift ;;
     --engine) pass+=("$1" "${2:?--engine needs a value}"); shift 2 ;;
+    --host) pass+=("$1" "${2:?--host needs a value}")
+            REMOTE_HOST="$2"; _v="FOLDER_MAPS_${2//[^A-Za-z0-9]/_}"; FOLDER_MAPS="${!_v:-$FOLDER_MAPS}"; shift 2 ;;
     *) dir="$1"; shift ;;
   esac; done
   dir="$(cd "${dir:-$PWD}" 2>/dev/null && pwd)" || { echo "folder not found" >&2; return 1; }
@@ -608,6 +617,30 @@ cmd_approve() {
   return 1
 }
 
+# remote-pair linux-setup <host> — make a headless Linux host GUI-capable (virtual desktop + claude skill).
+cmd_linux_setup() {
+  local host="${1:-}" src="$RP_DIR/bin/linux-host-setup.sh"
+  [ -n "$host" ] || { echo "linux-setup <ssh-host>" >&2; return 2; }
+  [ -f "$src" ] || { warn "missing $src — reinstall client"; return 1; }
+  # copy then run (not 'bash -s': apt/dpkg may read stdin)
+  ssh -o BatchMode=yes "$host" 'cat > /tmp/rp-linux-host-setup.sh' < "$src" \
+    && ssh -o BatchMode=yes "$host" 'bash /tmp/rp-linux-host-setup.sh; rc=$?; rm -f /tmp/rp-linux-host-setup.sh; exit $rc'
+}
+
+# remote-pair gui [host] — view/control the host's virtual desktop in macOS Screen Sharing (ssh-tunneled VNC).
+cmd_gui() {
+  local host="${1:-$REMOTE_HOST}" port=15901 pw rport=$((5900 + ${RP_DISPLAY:-1}))
+  [ -n "$host" ] || { echo "gui <ssh-host>" >&2; return 2; }
+  pw="$(ssh -o BatchMode=yes -o ConnectTimeout=6 "$host" 'cat ~/.vnc/passwd.txt' 2>/dev/null)" && [ -n "$pw" ] \
+    || { warn "no virtual desktop on $host — run: remote-pair linux-setup $host"; return 1; }
+  while nc -z localhost "$port" 2>/dev/null; do port=$((port+1)); done
+  # 'sleep 20': tunnel closes by itself once Screen Sharing disconnects (no stray background ssh)
+  ssh -f -o BatchMode=yes -o ExitOnForwardFailure=yes -L "$port:localhost:$rport" "$host" sleep 20 \
+    || { warn "ssh tunnel to $host failed"; return 1; }
+  ok "tunnel localhost:$port → $host:$rport — opening Screen Sharing"
+  open "vnc://:${pw}@localhost:${port}"
+}
+
 # remote-pair logs [--host] [-f] [-n N]
 #   default: tail local launcher + app logs.  --host: tail the host's logs over ssh (correlate by session name).  -f: follow.
 cmd_logs() {
@@ -637,13 +670,14 @@ cmd_self_update() {
   c "self-update ← $repo@$ref"
   local tmp; tmp="$(mktemp -d)" || { warn "mktemp 실패"; return 1; }
   local got=0 f
-  for f in remote-pair remote-pair-launch hangul-romanize; do
+  for f in remote-pair remote-pair-launch hangul-romanize linux-host-setup.sh; do
     curl -fsSL "$base/$f" -o "$tmp/$f" 2>/dev/null && [ -s "$tmp/$f" ] && got=$((got+1))
   done
   [ "$got" -ge 2 ] || { warn "다운로드 실패(got=$got) — 네트워크/repo 확인"; rm -rf "$tmp"; return 1; }
   [ -s "$tmp/remote-pair" ]        && { chmod +x "$tmp/remote-pair";        mv "$tmp/remote-pair" "$SELF_CLI" && ok "CLI → $SELF_CLI"; }
   [ -s "$tmp/remote-pair-launch" ] && { chmod +x "$tmp/remote-pair-launch"; mkdir -p "$(dirname "$LAUNCHER")"; mv "$tmp/remote-pair-launch" "$LAUNCHER" && ok "launcher → $LAUNCHER"; }
   [ -s "$tmp/hangul-romanize" ]    && { chmod +x "$tmp/hangul-romanize";    mkdir -p "$RP_DIR/bin"; mv "$tmp/hangul-romanize" "$RP_DIR/bin/hangul-romanize"; }
+  [ -s "$tmp/linux-host-setup.sh" ] && { mkdir -p "$RP_DIR/bin"; mv "$tmp/linux-host-setup.sh" "$RP_DIR/bin/linux-host-setup.sh"; }
   rm -rf "$tmp"; ok "self-update 완료 — 다음 실행부터 적용"
 }
 
@@ -661,6 +695,8 @@ case "${1:-help}" in
   logs)    shift; cmd_logs "$@" ;;
   self-update|update) shift; cmd_self_update "$@" ;;
   host)    cmd_host ;;
-  help|-h|--help) sed -n '3,20p' "$0" ;;
+  gui)     shift; cmd_gui "$@" ;;
+  linux-setup) shift; cmd_linux_setup "$@" ;;
+  help|-h|--help) sed -n '3,22p' "$0" ;;
   *) echo "unknown command: $1" >&2; sed -n '3,20p' "$0"; exit 2 ;;
 esac
