@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# t_07_resilience — reach 실패/tailscale exit-node/로컬 폴백 + dir-check 강건성.
+# t_07_resilience — reach 실패/tailscale exit-node/오프라인 에러(로컬 폴백 없음) + dir-check 강건성.
 cd "$(dirname "$0")"; . ./lib.sh
 
 # ── 공통 헬퍼: sleep mock (dir-check 재시도 sleep 1 / tailscale sleep 2 단축) ──
@@ -45,7 +45,7 @@ SUDO
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 시나리오 1: reach 실패 + tailscale 부재 → stderr 경고 + 로컬 폴백
+# 시나리오 1: reach 실패 + tailscale 부재 → stderr 경고 + 에러 종료(rc=3, 로컬 폴백 없음)
 # ─────────────────────────────────────────────────────────────────────────────
 new_sandbox
 # tailscale 제외 — command -v tailscale 가 실패하도록
@@ -59,8 +59,10 @@ MOCK_REACH=fail MOCK_HASSESSION=0 \
 it "s1/reach-fail-no-tailscale: tailscale CLI 없음 경고"
 assert_contains "$RP_ERR" "tailscale" "stderr 에 tailscale 언급"
 
-it "s1/reach-fail-no-tailscale: 로컬 폴백 (tmux-aqua new-session)"
-assert_contains "$MLOG" "new-session" "로컬 new-session 호출됨"
+it "s1/reach-fail-no-tailscale: 오프라인 → 에러 종료 (로컬 폴백 없음)"
+assert_rc "$RP_RC" 3 "unreachable remote exits rc=3"
+assert_absent "$MLOG" "new-session" "로컬 세션 미생성"
+assert_contains "$RP_ERR" "not falling back to local" "에러 메시지에 폴백 안 함 명시"
 
 it "s1/reach-fail-no-tailscale: mosh 미호출"
 assert_absent "$MLOG" "mosh|" "mosh 미호출 확인"
@@ -68,7 +70,7 @@ assert_absent "$MLOG" "mosh|" "mosh 미호출 확인"
 cleanup_sandbox
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 시나리오 2: reach 실패 + tailscale 있음 + online exit-node → set 후 여전히 실패 → 로컬 폴백
+# 시나리오 2: reach 실패 + tailscale 있음 + online exit-node → set 후 여전히 실패 → 에러 종료(rc=3)
 # ─────────────────────────────────────────────────────────────────────────────
 new_sandbox
 make_all_mocks ssh mosh tmux tmux-aqua claude tailscale hangul-romanize launchctl open tput
@@ -84,8 +86,10 @@ MOCK_REACH=fail MOCK_HASSESSION=0 \
 it "s2/exit-node-set: tailscale set --exit-node 호출됨"
 assert_contains "$MLOG" "tailscale|set|--exit-node=exit.example.ts.net" "exit-node 설정 호출"
 
-it "s2/exit-node-set: 로컬 폴백 (tmux-aqua new-session)"
-assert_contains "$MLOG" "new-session" "로컬 new-session 호출됨"
+it "s2/exit-node-set: 오프라인 → 에러 종료 (로컬 폴백 없음)"
+assert_rc "$RP_RC" 3 "unreachable remote exits rc=3"
+assert_absent "$MLOG" "new-session" "로컬 세션 미생성"
+assert_contains "$RP_ERR" "not falling back to local" "에러 메시지에 폴백 안 함 명시"
 
 it "s2/exit-node-set: mosh 미호출"
 assert_absent "$MLOG" "mosh|" "mosh 미호출 확인"
@@ -113,7 +117,7 @@ assert_contains "$MLOG" "mosh|" "mosh 호출 확인 (원격 attach)"
 cleanup_sandbox
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 시나리오 4: dir-check ssherr (3회 실패) → 로컬 폴백 + stderr 에 3-retry 언급
+# 시나리오 4: dir-check ssherr (3회 실패) → 에러 종료(rc=3) + stderr 에 3-retry 언급
 # ─────────────────────────────────────────────────────────────────────────────
 new_sandbox
 make_all_mocks ssh mosh tmux tmux-aqua claude tailscale hangul-romanize launchctl open tput
@@ -123,8 +127,10 @@ mkdir -p "$SBX/myproject"
 MOCK_REACH=ok MOCK_DIRCHECK=ssherr MOCK_HASSESSION=0 \
   run_launcher --remote "$SBX/myproject"
 
-it "s4/dir-ssherr: 로컬 폴백 (tmux-aqua new-session)"
-assert_contains "$MLOG" "new-session" "로컬 new-session 호출됨"
+it "s4/dir-ssherr: 오프라인 → 에러 종료 (로컬 폴백 없음)"
+assert_rc "$RP_RC" 3 "unreachable remote exits rc=3"
+assert_absent "$MLOG" "new-session" "로컬 세션 미생성"
+assert_contains "$RP_ERR" "not falling back to local" "에러 메시지에 폴백 안 함 명시"
 
 it "s4/dir-ssherr: mosh 미호출"
 assert_absent "$MLOG" "mosh|" "mosh 미호출 확인"

@@ -147,7 +147,7 @@ RBODY3=""
 [ -n "$RFILE3" ] && [ -f "$RFILE3" ] && RBODY3="$(cat "$RFILE3")"
 assert_absent "$RBODY3" "CL_CONTINUE" "no CL_CONTINUE for _2"
 assert_contains "$RBODY3" "FIRST_LAUNCH=1" "_2 first invocation is fresh"
-assert_contains "$RBODY3" 'OWN_SID="$(uuidgen' "_2 owns an independent conversation ID"
+assert_contains "$RBODY3" 'OWN_SID="$( (uuidgen' "_2 owns an independent conversation ID (uuidgen, /proc fallback on Linux)"
 
 it "s3/CLAUDE_WARP_RC=_2 session name"
 assert_contains "$RBODY3" "export CLAUDE_WARP_RC=$SESS3_2" "CLAUDE_WARP_RC set to _2"

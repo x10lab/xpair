@@ -68,7 +68,7 @@ cleanup_sandbox
 # ────────────────────────────────────────────────────────────
 # 시나리오 5: REMOTE_HOST 설정 + 플래그 없음 + tty 없음 → ask()=""→remote 기본
 # (테스트 환경에는 tty 없음 → read </dev/tty 실패 → ans="" → 기본 remote)
-# New prompt format: "Launch claude for "<proj>":" with "session _N  (state)" annotation.
+# Interactive menus (device → engine, availability-probed) need a tty; covered by manual pty runs.
 # ────────────────────────────────────────────────────────────
 new_sandbox
 make_all_mocks
@@ -79,32 +79,11 @@ it "target/no-tty-no-flags→remote-default"
 assert_contains "$MLOG" "ssh|"  "ssh reach 호출(no-tty 원격 기본)"
 assert_contains "$MLOG" "mosh|" "mosh attach 호출(no-tty 원격 기본)"
 
-it "target/prompt-contains-session-annotation"
-# The interactive prompt is printed to stdout before ask() reads /dev/tty.
-# With no tty, prompt is still emitted to stdout — check it contains "session _" and a state word.
-assert_contains "$RP_OUT" "session _" "prompt contains 'session _' annotation"
-
-it "target/prompt-contains-state-word"
-# State is exactly one of: new, reattach, fresh
-case "$RP_OUT" in
-  *"(new)"*|*"(reattach)"*|*"(fresh)"*)
-    _pass "prompt contains state word" ;;
-  *)
-    _fail "prompt missing state word :: RP_OUT=[$RP_OUT]" ;;
-esac
-assert_absent "$RP_OUT" "new/reattach" "prompt never emits ambiguous state"
-
-cleanup_sandbox
-
-# A live remote tmux _1 is labeled reattach (not new).
-new_sandbox
-make_all_mocks
-MOCK_REMOTE_SESS_EXISTS=1 MOCK_REACH=ok MOCK_DIRCHECK=__YES__ \
-  run_launcher "$SBX"
-
-it "target/prompt-live-remote-session→reattach"
-assert_contains "$RP_OUT" "(reattach)" "live remote tmux is labeled reattach"
-assert_absent "$RP_OUT" "new/reattach" "live remote state is unambiguous"
+it "target/no-tty-no-menu-no-probe"
+# Without a tty the device/engine menus are skipped entirely (no parallel device probes).
+assert_absent "$RP_OUT" "Launch \"" "no device menu without a tty"
+assert_absent "$RP_OUT" "Agent engine:" "no engine menu without a tty"
+assert_absent "$MLOG" "command -v codex" "no engine availability probe without a tty"
 
 cleanup_sandbox
 
@@ -113,7 +92,7 @@ new_sandbox
 make_all_mocks
 META_DIR="$SBX/proj;echo-injected"
 mkdir -p "$META_DIR"
-META_KEY="$(printf '%s' "$(basename "$META_DIR")" | shasum -a 256 | cut -c1-12)"
+META_KEY="$(printf 'rom:%s' "$(basename "$META_DIR")" | shasum -a 256 | cut -c1-12)"
 mkdir -p "$RP_DIR/session-names"
 printf '%s' 'proj;echo-injected' > "$RP_DIR/session-names/$META_KEY"
 MOCK_REACH=ok MOCK_DIRCHECK=__YES__ \

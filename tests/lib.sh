@@ -39,6 +39,11 @@ assert_eq()       { [ "$1" = "$2" ] && _pass "eq '$2' ($3)" || _fail "expected '
 HOME_REAL="${HOME_REAL:-$HOME}"
 
 new_sandbox() {
+  # Isolation: a developer shell may export real RemotePair config (e.g. a profile that sources
+  # ~/.remote-pair/*.env with set -a). Leaked LOCAL_BIN/REMOTE_HOST/FOLDER_MAPS would point the
+  # launcher at real binaries/hosts instead of the sandbox mocks.
+  unset LOCAL_BIN AQUA_SOCK REMOTE_HOST REMOTE_HOSTS FOLDER_MAPS RP_YES RP_ENGINE HROMANIZE LAUNCHER TERMINAL_APP
+  unset $(compgen -v FOLDER_MAPS_) 2>/dev/null || true
   SBX="$(mktemp -d -t rpltest.XXXXXX)"
   export HOME="$SBX"
   RP_DIR="$SBX/.remote-pair"
@@ -100,11 +105,11 @@ case "$last" in
       __NO__)  echo __NO__;  exit 0 ;;
       ssherr)  exit 255 ;;
     esac ;;
-  \$HOME/.local/bin/tmux-aqua*" has-session -t "*)
-    [ "$MOCK_REMOTE_SESS_EXISTS" = 1 ] && exit 0 || exit 1 ;;
   *__SESSION__*|*RESPAWN_B64*) # 원격 setup 스크립트
     printf '%s' "$last" > "$SSH_CAPTURE"
     echo "__SESSION__:${MOCK_REMOTE_SESSION:-rp_remote_1}"; exit 0 ;;
+  *" has-session -t "*)   # remote session probe — after the setup case: the setup script also contains this text (launcher sends "tm() {…}; tm has-session -t …")
+    [ "$MOCK_REMOTE_SESS_EXISTS" = 1 ] && exit 0 || exit 1 ;;
   *detach-client*) exit 0 ;;
   *list-sessions*) printf '%s\n' "${MOCK_ATT:-}"; exit 0 ;;
   *mkdir*) exit 0 ;;
