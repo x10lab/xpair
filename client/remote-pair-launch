@@ -174,13 +174,29 @@ _readable() {
 # Session name = "<device>_<engine>_<folder>_<N>" (no path hash), ≤ SESS_MAX (40) chars in total.
 # 3 chars are reserved for "_<N>" (N ≤ 99). Only the folder part is cut; device and engine stay whole
 # (an absurdly long device name could still exceed the cap — the folder keeps at least 1 char).
+# A cut folder name ends in a disambiguation digit (changeobst0, changeobst1, …): different folders
+# sharing a truncated prefix on the same device+engine get distinct digits. The digit is recorded per
+# folder in $_TRCACHE/truncated (client-local, like the romanize cache) so a folder keeps its digit.
 SESS_MAX=40
 _sess_base() { # $1=device $2=dir → "<device>_<engine>_<folder>"
-  local host="${1//[.:]/_}" dir="$2" name max
+  local host="${1//[.:]/_}" dir="$2" name max pre scope reg k used
   max=$(( SESS_MAX - 3 - ${#host} - 1 - ${#RP_ENGINE} - 1 ))
-  [ "$max" -lt 1 ] && max=1
-  name="$(_readable "$(basename "$dir")" | cut -c1-"$max" | LC_ALL=C sed 's/[-_]*$//')"
-  name="${name//[.:]/_}"
+  [ "$max" -lt 2 ] && max=2
+  name="$(_readable "$(basename "$dir")")"; name="${name//[.:]/_}"
+  if [ "${#name}" -gt "$max" ]; then
+    pre="$(printf '%s' "$name" | cut -c1-$((max - 1)) | LC_ALL=C sed 's/[-_]*$//')"
+    scope="${host}_${RP_ENGINE}_${pre}"; reg="$_TRCACHE/truncated"
+    k="$(awk -F'\t' -v s="$scope" -v d="$dir" '$1==s && $3==d {print $2; exit}' "$reg" 2>/dev/null)"
+    if [ -z "$k" ]; then
+      used=" $(awk -F'\t' -v s="$scope" '$1==s {printf "%s ", $2}' "$reg" 2>/dev/null)"
+      k=9   # ponytail: >10 folders sharing one prefix reuse 9; widen to two digits if that ever happens
+      for _d in 0 1 2 3 4 5 6 7 8 9; do case "$used" in *" $_d "*) ;; *) k=$_d; break ;; esac; done
+      mkdir -p "$_TRCACHE"; printf '%s\t%s\t%s\n' "$scope" "$k" "$dir" >> "$reg"
+    fi
+    name="${pre}${k}"
+  else
+    name="$(printf '%s' "$name" | LC_ALL=C sed 's/[-_]*$//')"
+  fi
   printf '%s_%s_%s' "$host" "$RP_ENGINE" "${name:-x}"
 }
 

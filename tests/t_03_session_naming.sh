@@ -20,10 +20,15 @@ extract_session() {
 }
 
 # 독립 구현: 기대 세션명 (첫 세션 _1)
-expect_name() { # $1=folder-slug  $2=engine(default claude)
-  local slug="$1" eng="${2:-claude}" max
+expect_name() { # $1=folder-slug  $2=engine(default claude)  $3=disambiguation digit when cut (default 0)
+  local slug="$1" eng="${2:-claude}" k="${3:-0}" max
   max=$(( 40 - 3 - ${#HOST_SAFE} - 1 - ${#eng} - 1 ))
-  slug="$(printf '%s' "$slug" | cut -c1-"$max" | LC_ALL=C sed 's/[-_]*$//' | tr '.:' '__')"
+  slug="$(printf '%s' "$slug" | tr '.:' '__')"
+  if [ "${#slug}" -gt "$max" ]; then
+    slug="$(printf '%s' "$slug" | cut -c1-$((max - 1)) | LC_ALL=C sed 's/[-_]*$//')$k"
+  else
+    slug="$(printf '%s' "$slug" | LC_ALL=C sed 's/[-_]*$//')"
+  fi
   printf '%s_%s_%s_1' "$HOST_SAFE" "$eng" "$slug"
 }
 
@@ -105,7 +110,17 @@ it "length/cap-40"
 assert_rc "$RP_RC" 0 "긴 폴더명 launch 성공"
 if [ "${#GOT7}" -le 40 ]; then _pass "len ${#GOT7} ≤ 40"; else _fail "len ${#GOT7} > 40 :: $GOT7"; fi
 assert_contains "$GOT7" "${HOST_SAFE}_opencode_a-very" "기기명·엔진명 유지, 폴더명 앞부분 유지"
-assert_eq "$GOT7" "$(expect_name a-very-long-folder-name-that-would-overflow-the-cap opencode)" "독립 구현과 일치"
+assert_eq "$GOT7" "$(expect_name a-very-long-folder-name-that-would-overflow-the-cap opencode 0)" "잘린 이름 끝에 구분 번호 0"
+# 같은 앞부분으로 잘리는 다른 폴더 → 구분 번호 1
+: > "$MOCKLOG"
+LONG_DIR2="$SBX/a-very-long-folder-name-that-would-overflow-the-cap-2"; mkdir -p "$LONG_DIR2"
+MOCK_HASSESSION=0 run_launcher --local --engine opencode "$LONG_DIR2"
+it "length/disambiguation-digit"
+assert_eq "$(extract_session)" "$(expect_name a-very-long-folder-name-that-would-overflow-the-cap opencode 1)" "같은 접두 다른 폴더 → 구분 번호 1"
+# 첫 폴더 재실행 → 번호 0 유지 (기록 기반, 안정)
+: > "$MOCKLOG"
+MOCK_HASSESSION=0 run_launcher --local --engine opencode "$LONG_DIR"
+assert_eq "$(extract_session)" "$GOT7" "같은 폴더 → 같은 번호(0) 유지"
 cleanup_sandbox
 
 # ── 정적: 해시가 이름에 들어가지 않음 ──
