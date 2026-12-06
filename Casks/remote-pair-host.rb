@@ -1,6 +1,6 @@
 cask "remote-pair-host" do
-  version "0.4.14"
-  sha256 "42a97216d19faa51c8c12e0e3c040c9f7c1f0ea932af4b2e727c51e3335c0687"
+  version "0.4.16"
+  sha256 "2ea97a76acd0371cf081f90c6bfdb4d245c201d8ffeadd77efb3ef23810b8790"
 
   url "https://github.com/ghyeongl/remote-pair/releases/download/v#{version}/RemotePairHost-#{version}.zip"
   name "RemotePairHost"
